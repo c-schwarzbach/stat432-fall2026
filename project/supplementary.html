@@ -1,0 +1,354 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ames Housing — Supplementary Report</title><style>body{margin:0;background:#eef2f6;color:#203044;font:15px/1.55 system-ui,sans-serif}main{max-width:1050px;margin:auto;background:white;padding:32px}header{background:#163653;color:white;padding:28px 32px;margin:-32px -32px 24px}h1{font-size:30px;margin:0}h2{color:#163653;border-bottom:1px solid #dbe3eb;padding-bottom:6px}p{margin:8px 0 14px}pre{background:#f4f7fa;border:1px solid #dbe3eb;border-radius:6px;padding:14px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,Consolas,monospace}a{color:#175b90}.note{border-left:4px solid #b58235;background:#fff8eb;padding:12px 16px}nav a{display:inline-block;margin:4px 12px 4px 0}@media print{body{background:white}main{padding:0}header{margin:0;color:#163653;background:white;padding:0}pre{font-size:8.5pt;line-height:1.35}h2{break-after:avoid}@page{size:letter;margin:.55in}}</style></head><body><main><header><h1>Supplementary Report</h1><p>Understanding and Predicting Housing Prices · STAT 432</p><p>Cameron Schwarzbach · NetID: cs148</p></header><p>This supplement documents the supplied Python implementation for the Ames Housing project. The main report contains the findings and interpretations; the reusable analysis skill is reproduced at the end of this appendix.</p><h2>Running the analysis</h2><p>Python 3.9 or later with compatible versions of NumPy, pandas, SciPy, scikit-learn and Matplotlib is required. Place the Ames training CSV in the data folder and save the code below as housing_project.py.</p><pre>python housing_project.py --data path/to/folder_with_train.csv --out results</pre><p>The script writes figures to results/figs/ and numerical summaries to results/results.json. It also prints model results to the console. The source estimates a runtime of 5–8 minutes on one CPU core; actual runtime may vary.</p><div class="note"><strong>Scope and verification:</strong> The supplied script is reproduced unchanged. It contains exploratory Ward clustering, Gaussian mixtures, stability checks and a mean baseline beyond the final report’s selected methods. Its log-scale error uses log(price), rather than log(1 + price). The elastic-net augmented-feature cross-validation fits PCA and clustering before splitting into folds, so that comparison is exploratory rather than strictly fold-isolated. The separate AI-agent skill tests are not implemented in this script. The source passes a Python syntax check; it has not been executed for this supplement, and exact agreement with the final report has not been verified.</div><h2>Python source</h2><nav><a href="#s0">Setup and dependencies</a><a href="#s1">Data preparation</a><a href="#s2">Exploratory analysis</a><a href="#s3">Unsupervised learning</a><a href="#s4">Supervised learning</a><a href="#s5">Execution</a></nav><section id="s0"><h2>1. Setup and dependencies</h2><p>Imports, random seed and plotting settings.</p><pre><code>&quot;&quot;&quot;
+Ames housing final project: data prep, unsupervised learning, supervised learning, importance.
+Usage:  python housing_project.py --data path/to/folder_with_train.csv --out results
+Needs:  python&gt;=3.9, numpy, pandas, scipy, scikit-learn, matplotlib
+Outputs (in --out): figs/*.png, results.json, tables printed to the console.
+Runtime: roughly 5-8 minutes on one CPU core (the random-forest grid is the slow part).
+&quot;&quot;&quot;
+import argparse, json, os, warnings
+import numpy as np, pandas as pd
+import matplotlib; matplotlib.use(&#x27;Agg&#x27;)
+import matplotlib.pyplot as plt
+from scipy.cluster import hierarchy as hc
+from sklearn.base import clone
+from sklearn.cluster import KMeans, AgglomerativeClustering
+from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import PCA
+from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import ElasticNet, LinearRegression
+from sklearn.metrics import adjusted_rand_score as ari, silhouette_score
+from sklearn.mixture import GaussianMixture
+from sklearn.model_selection import GridSearchCV, KFold, cross_val_predict, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
+from sklearn.svm import SVR
+from sklearn.tree import DecisionTreeRegressor
+warnings.filterwarnings(&#x27;ignore&#x27;)
+
+SEED = 42
+QUAL = {&#x27;None&#x27;: 0, &#x27;Po&#x27;: 1, &#x27;Fa&#x27;: 2, &#x27;TA&#x27;: 3, &#x27;Gd&#x27;: 4, &#x27;Ex&#x27;: 5}
+ORD_COLS = [&#x27;ExterQual&#x27;, &#x27;ExterCond&#x27;, &#x27;BsmtQual&#x27;, &#x27;BsmtCond&#x27;, &#x27;HeatingQC&#x27;, &#x27;KitchenQual&#x27;, &#x27;FireplaceQu&#x27;, &#x27;GarageQual&#x27;, &#x27;GarageCond&#x27;, &#x27;PoolQC&#x27;]
+BLUE, ORANGE, GREEN, RED, PURP = &#x27;#1d568b&#x27;, &#x27;#e07b39&#x27;, &#x27;#3a9a6e&#x27;, &#x27;#c0392b&#x27;, &#x27;#7d5ba6&#x27;
+plt.rcParams.update({&#x27;font.size&#x27;: 10, &#x27;axes.spines.top&#x27;: False, &#x27;axes.spines.right&#x27;: False, &#x27;axes.titleweight&#x27;: &#x27;bold&#x27;})
+
+</code></pre></section><section id="s1"><h2>2. Data preparation</h2><p>Data loading, cleaning, engineered features, outlier rule and stratified train/test split.</p><pre><code># ----------------------------------------------------------------------------- 1. data preparation
+def load_raw(data_dir):
+    # In this file &quot;NA&quot; and &quot;None&quot; are real category labels, so pandas&#x27; default NA parsing must be OFF.
+    return pd.read_csv(os.path.join(data_dir, &#x27;train.csv&#x27;), keep_default_na=False, na_values=[&#x27;&#x27;])
+
+def clean(df):
+    d = df.copy()
+    for c in [&#x27;LotFrontage&#x27;, &#x27;MasVnrArea&#x27;, &#x27;GarageYrBlt&#x27;]:          # numeric columns stored as text because of &quot;NA&quot;
+        d[c] = pd.to_numeric(d[c].replace(&#x27;NA&#x27;, np.nan), errors=&#x27;coerce&#x27;)
+    d.loc[d[&#x27;MasVnrType&#x27;] == &#x27;NA&#x27;, &#x27;MasVnrType&#x27;] = np.nan            # genuinely unknown
+    d.loc[d[&#x27;Electrical&#x27;] == &#x27;NA&#x27;, &#x27;Electrical&#x27;] = np.nan
+    for c in d.select_dtypes(include=[&#x27;object&#x27;, &#x27;string&#x27;]).columns.difference([&#x27;MasVnrType&#x27;, &#x27;Electrical&#x27;]):
+        d[c] = d[c].replace(&#x27;NA&#x27;, &#x27;None&#x27;)                            # &quot;NA&quot; = feature absent -&gt; explicit level
+    for c in ORD_COLS:                                               # ordered quality scales -&gt; 0..5
+        d[c] = d[c].map(QUAL).astype(float)
+    d[&#x27;HasGarage&#x27;] = (d[&#x27;GarageType&#x27;] != &#x27;None&#x27;).astype(int)
+    d[&#x27;GarageYrBlt&#x27;] = d[&#x27;GarageYrBlt&#x27;].fillna(d[&#x27;YearBuilt&#x27;])
+    d[&#x27;TotalSF&#x27;] = d[&#x27;TotalBsmtSF&#x27;] + d[&#x27;1stFlrSF&#x27;] + d[&#x27;2ndFlrSF&#x27;]
+    d[&#x27;TotalBath&#x27;] = d[&#x27;FullBath&#x27;] + 0.5 * d[&#x27;HalfBath&#x27;] + d[&#x27;BsmtFullBath&#x27;] + 0.5 * d[&#x27;BsmtHalfBath&#x27;]
+    d[&#x27;HouseAge&#x27;] = d[&#x27;YrSold&#x27;] - d[&#x27;YearBuilt&#x27;]
+    d[&#x27;RemodAge&#x27;] = d[&#x27;YrSold&#x27;] - d[&#x27;YearRemodAdd&#x27;]
+    d[&#x27;PorchSF&#x27;] = d[&#x27;OpenPorchSF&#x27;] + d[&#x27;EnclosedPorch&#x27;] + d[&#x27;3SsnPorch&#x27;] + d[&#x27;ScreenPorch&#x27;] + d[&#x27;WoodDeckSF&#x27;]
+    d[&#x27;MSSubClass&#x27;] = d[&#x27;MSSubClass&#x27;].astype(str)                    # codes, not quantities
+    d[&#x27;MoSold&#x27;] = d[&#x27;MoSold&#x27;].astype(str)
+    return d
+
+def get_data(data_dir):
+    raw = load_raw(data_dir); d = clean(raw)
+    drop = (d[&#x27;GrLivArea&#x27;] &gt; 4000) &amp; (d[&#x27;SaleCondition&#x27;] == &#x27;Partial&#x27;)   # De Cock (2011) rule: 2 homes
+    return raw, d.loc[~drop].reset_index(drop=True), d.loc[drop]
+
+def split(d):
+    bins = pd.qcut(d[&#x27;SalePrice&#x27;], 5, labels=False)
+    tr, te = train_test_split(d, test_size=0.2, random_state=SEED, stratify=bins)
+    return tr.reset_index(drop=True), te.reset_index(drop=True)
+
+def rm(a, b): return float(np.sqrt(np.mean((np.asarray(a) - np.asarray(b)) ** 2)))
+
+</code></pre></section><section id="s2"><h2>3. Exploratory analysis</h2><p>Price distributions, size and quality plots, correlations and neighborhood comparisons.</p><pre><code># ----------------------------------------------------------------------------- 2. EDA figures
+def eda(raw_c, d, fig):
+    y = d.SalePrice
+    f, ax = plt.subplots(1, 2, figsize=(9, 3.4))
+    ax[0].hist(y / 1e3, bins=40, color=BLUE); ax[0].set_xlabel(&#x27;Sale price ($000)&#x27;); ax[0].set_ylabel(&#x27;Homes&#x27;); ax[0].set_title(&#x27;Raw price&#x27;)
+    ax[1].hist(np.log(y), bins=40, color=GREEN); ax[1].set_xlabel(&#x27;log(sale price)&#x27;); ax[1].set_title(&#x27;Log price&#x27;)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/price_dist.png&#x27;, dpi=110); plt.close()
+    f, ax = plt.subplots(1, 2, figsize=(9, 3.6))
+    ax[0].scatter(raw_c.GrLivArea, raw_c.SalePrice / 1e3, s=8, c=&#x27;#7f8c9a&#x27;, alpha=.6)
+    rem = raw_c[(raw_c.GrLivArea &gt; 4000) &amp; (raw_c.SaleCondition == &#x27;Partial&#x27;)]
+    ax[0].scatter(rem.GrLivArea, rem.SalePrice / 1e3, s=60, facecolors=&#x27;none&#x27;, edgecolors=RED, lw=1.8, label=&#x27;removed (2 partial sales)&#x27;)
+    ax[0].set_xlabel(&#x27;Above-ground living area (sq ft)&#x27;); ax[0].set_ylabel(&#x27;Sale price ($000)&#x27;); ax[0].legend(frameon=False); ax[0].set_title(&#x27;Size vs price&#x27;)
+    q = d.groupby(&#x27;OverallQual&#x27;).SalePrice.apply(list)
+    ax[1].boxplot([np.array(v) / 1e3 for v in q.values], tick_labels=q.index, showfliers=False, patch_artist=True,
+                  boxprops=dict(facecolor=&#x27;#cfe0f1&#x27;), medianprops=dict(color=RED))
+    ax[1].set_xlabel(&#x27;Overall quality (1-10)&#x27;); ax[1].set_ylabel(&#x27;Sale price ($000)&#x27;); ax[1].set_title(&#x27;Price by quality&#x27;)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/eda_size_quality.png&#x27;, dpi=110); plt.close()
+    num = d.select_dtypes(exclude=[&#x27;object&#x27;, &#x27;string&#x27;]).drop(columns=[&#x27;Id&#x27;, &#x27;SalePrice&#x27;])
+    cor = num.apply(lambda s: s.corr(np.log(d.SalePrice), method=&#x27;spearman&#x27;)).dropna().sort_values()
+    top = pd.concat([cor.head(4), cor.tail(10)])
+    nb = d.groupby(&#x27;Neighborhood&#x27;).SalePrice.median().sort_values()
+    f, ax = plt.subplots(1, 2, figsize=(10, 4.2), gridspec_kw={&#x27;width_ratios&#x27;: [1, 1.2]})
+    ax[0].barh(top.index, top.values, color=[BLUE if v &gt; 0 else ORANGE for v in top.values])
+    ax[0].set_xlabel(&#x27;Spearman correlation with log price&#x27;); ax[0].set_title(&#x27;Strongest numeric associations&#x27;)
+    ax[1].boxplot([d.loc[d.Neighborhood == n, &#x27;SalePrice&#x27;] / 1e3 for n in nb.index], tick_labels=nb.index, showfliers=False,
+                  patch_artist=True, boxprops=dict(facecolor=&#x27;#cfe0f1&#x27;), medianprops=dict(color=RED))
+    ax[1].tick_params(axis=&#x27;x&#x27;, rotation=90, labelsize=7); ax[1].set_ylabel(&#x27;Sale price ($000)&#x27;); ax[1].set_title(&#x27;Price by neighbourhood&#x27;)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/eda_corr_nbhd.png&#x27;, dpi=110); plt.close()
+
+</code></pre></section><section id="s3"><h2>4. Unsupervised learning</h2><p>PCA and K-means diagnostics and profiles; also includes exploratory Ward and Gaussian mixture analyses not retained in the final report.</p><pre><code># ----------------------------------------------------------------------------- 3. unsupervised learning
+UNSUP = [&#x27;log GrLivArea&#x27;, &#x27;TotalBsmtSF&#x27;, &#x27;GarageArea&#x27;, &#x27;log LotArea&#x27;, &#x27;OverallQual&#x27;, &#x27;OverallCond&#x27;, &#x27;YearBuilt&#x27;,
+         &#x27;TotRmsAbvGrd&#x27;, &#x27;TotalBath&#x27;, &#x27;BedroomAbvGr&#x27;, &#x27;KitchenQual&#x27;, &#x27;Fireplaces&#x27;]
+def unsup_feats(df):
+    return pd.DataFrame({&#x27;log GrLivArea&#x27;: np.log(df.GrLivArea), &#x27;TotalBsmtSF&#x27;: df.TotalBsmtSF, &#x27;GarageArea&#x27;: df.GarageArea,
+        &#x27;log LotArea&#x27;: np.log(df.LotArea), &#x27;OverallQual&#x27;: df.OverallQual, &#x27;OverallCond&#x27;: df.OverallCond, &#x27;YearBuilt&#x27;: df.YearBuilt,
+        &#x27;TotRmsAbvGrd&#x27;: df.TotRmsAbvGrd, &#x27;TotalBath&#x27;: df.TotalBath, &#x27;BedroomAbvGr&#x27;: df.BedroomAbvGr,
+        &#x27;KitchenQual&#x27;: df.KitchenQual, &#x27;Fireplaces&#x27;: df.Fireplaces})
+
+def unsupervised(tr, te, fig):
+    R = {}
+    Xtr, Xte = unsup_feats(tr), unsup_feats(te)
+    sc = StandardScaler().fit(Xtr); Ztr, Zte = sc.transform(Xtr), sc.transform(Xte)       # training statistics only
+    pca = PCA().fit(Ztr); S = pca.transform(Ztr); ev = pca.explained_variance_ratio_
+    R[&#x27;pca_var&#x27;] = ev[:6].round(4).tolist(); R[&#x27;pca_cum&#x27;] = np.cumsum(ev)[:6].round(4).tolist()
+    R[&#x27;pca_eig_gt1&#x27;] = int((pca.explained_variance_ &gt; 1).sum()); R[&#x27;pca_n80&#x27;] = int(np.argmax(np.cumsum(ev) &gt;= .80) + 1)
+    R[&#x27;loadings&#x27;] = pd.DataFrame(pca.components_[:3].T, index=UNSUP, columns=[&#x27;PC1&#x27;, &#x27;PC2&#x27;, &#x27;PC3&#x27;]).round(3).to_dict(&#x27;index&#x27;)
+    lp = np.log(tr.SalePrice.values)
+    R[&#x27;pc_price_corr&#x27;] = [float(np.corrcoef(S[:, i], lp)[0, 1]) for i in range(3)]
+    # --- choose k: WCSS (inertia), silhouette, bootstrap stability, GMM BIC
+    ks = range(2, 9); wcss, sil, stab = {1: float(((Ztr - Ztr.mean(0)) ** 2).sum())}, [], []
+    rng = np.random.RandomState(SEED); fits = {}
+    for k in ks:
+        km = KMeans(k, n_init=25, random_state=SEED).fit(Ztr); fits[k] = km
+        wcss[k] = float(km.inertia_); sil.append(float(silhouette_score(Ztr, km.labels_)))
+        ar = []
+        for b in range(15):
+            idx = rng.choice(len(Ztr), len(Ztr), replace=True)
+            ar.append(ari(km.labels_, KMeans(k, n_init=5, random_state=b).fit(Ztr[idx]).predict(Ztr)))
+        stab.append(float(np.mean(ar)))
+    R[&#x27;wcss&#x27;] = wcss; R[&#x27;silhouette&#x27;] = dict(zip(ks, sil)); R[&#x27;stability_ari&#x27;] = dict(zip(ks, stab))
+    R[&#x27;ward_silhouette&#x27;] = {k: float(silhouette_score(Ztr, AgglomerativeClustering(k, linkage=&#x27;ward&#x27;).fit_predict(Ztr))) for k in ks}
+    R[&#x27;gmm_bic_4pc&#x27;] = [float(GaussianMixture(k, covariance_type=&#x27;full&#x27;, n_init=5, random_state=SEED).fit(S[:, :4]).bic(S[:, :4])) for k in range(1, 8)]
+    f, ax = plt.subplots(figsize=(7, 3.8)); ax.plot(list(wcss), list(wcss.values()), &#x27;o-&#x27;, color=BLUE)
+    ax.set_xlabel(&#x27;Number of clusters (K)&#x27;); ax.set_ylabel(&#x27;Within-cluster sum of squares (WCSS)&#x27;); ax.set_title(&#x27;K-means elbow plot&#x27;); ax.grid(alpha=.2)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/kmeans_wcss.png&#x27;, dpi=110); plt.close()
+    f, ax = plt.subplots(figsize=(7, 3.8)); ax.plot(list(ks), sil, &#x27;o-&#x27;, color=ORANGE)
+    ax.set_xlabel(&#x27;Number of clusters (K)&#x27;); ax.set_ylabel(&#x27;Mean silhouette&#x27;); ax.set_title(&#x27;Silhouette scores&#x27;); ax.grid(alpha=.2)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/kmeans_silhouette.png&#x27;, dpi=110); plt.close()
+    # --- final solution: k = 3 (chosen for stability, BIC and interpretability)
+    K = 3; km = fits[K]
+    order = pd.Series(tr.SalePrice.values).groupby(km.labels_).median().sort_values().index.tolist()   # label clusters 1..3 by median price
+    remap = {o: i for i, o in enumerate(order)}
+    lab = np.array([remap[l] for l in km.labels_]); lab_te = np.array([remap[l] for l in km.predict(Zte)])
+    ward = AgglomerativeClustering(K, linkage=&#x27;ward&#x27;).fit_predict(Ztr)
+    gl = GaussianMixture(K, covariance_type=&#x27;full&#x27;, n_init=5, random_state=SEED).fit(S[:, :4]).predict(S[:, :4])
+    R[&#x27;ari_k3&#x27;] = dict(kmeans_ward=ari(lab, ward), kmeans_gmm=ari(lab, gl), ward_gmm=ari(ward, gl))
+    R[&#x27;ari_k4_kmeans_ward&#x27;] = ari(fits[4].labels_, AgglomerativeClustering(4, linkage=&#x27;ward&#x27;).fit_predict(Ztr))
+    t = tr.assign(c=lab)
+    R[&#x27;profile&#x27;] = t.groupby(&#x27;c&#x27;).agg(n=(&#x27;Id&#x27;, &#x27;size&#x27;), median_price=(&#x27;SalePrice&#x27;, &#x27;median&#x27;), sqft=(&#x27;GrLivArea&#x27;, &#x27;mean&#x27;), quality=(&#x27;OverallQual&#x27;, &#x27;mean&#x27;),
+                                      year=(&#x27;YearBuilt&#x27;, &#x27;mean&#x27;), beds=(&#x27;BedroomAbvGr&#x27;, &#x27;mean&#x27;), cond=(&#x27;OverallCond&#x27;, &#x27;mean&#x27;)).round(1).to_dict(&#x27;index&#x27;)
+    R[&#x27;cluster_top_neighbourhoods&#x27;] = {int(c) + 1: (t.loc[t.c == c, &#x27;Neighborhood&#x27;].value_counts(normalize=True).head(3) * 100).round().to_dict() for c in range(K)}
+    ss_tot = ((lp - lp.mean()) ** 2).sum()
+    R[&#x27;cluster_logprice_variance_explained&#x27;] = float(sum((lab == c).sum() * (lp[lab == c].mean() - lp.mean()) ** 2 for c in range(K)) / ss_tot)
+    # --- figures
+    short = dict(zip(UNSUP, [&#x27;Area&#x27;, &#x27;Bsmt&#x27;, &#x27;Garage&#x27;, &#x27;Lot&#x27;, &#x27;Qual&#x27;, &#x27;Cond&#x27;, &#x27;Year&#x27;, &#x27;Rooms&#x27;, &#x27;Baths&#x27;, &#x27;Beds&#x27;, &#x27;Kitchen&#x27;, &#x27;Fireplc&#x27;]))
+    CC = [BLUE, ORANGE, GREEN]
+    f, ax = plt.subplots(1, 3, figsize=(13.5, 4.1))
+    s = ax[0].scatter(S[:, 0], S[:, 1], c=lp, cmap=&#x27;viridis&#x27;, s=9); plt.colorbar(s, ax=ax[0]).set_label(&#x27;log sale price (not used in PCA)&#x27;)
+    for i, n in enumerate(UNSUP):
+        ax[0].arrow(0, 0, pca.components_[0, i] * 8, pca.components_[1, i] * 8, color=RED, width=.02, head_width=.2, zorder=3)
+        ax[0].text(pca.components_[0, i] * 9.3, pca.components_[1, i] * 9.3, short[n], fontsize=7, color=RED, ha=&#x27;center&#x27;, va=&#x27;center&#x27;, zorder=4,
+                   bbox=dict(fc=&#x27;white&#x27;, ec=&#x27;none&#x27;, alpha=.7, pad=.5))
+    ax[0].set_xlabel(f&#x27;PC1 ({ev[0]*100:.1f}%)&#x27;); ax[0].set_ylabel(f&#x27;PC2 ({ev[1]*100:.1f}%)&#x27;); ax[0].set_title(&#x27;PCA biplot, shaded by price&#x27;)
+    for c in range(K): ax[1].scatter(S[lab == c, 0], S[lab == c, 1], s=9, color=CC[c], alpha=.75, label=f&#x27;Cluster {c+1} (n={(lab==c).sum()})&#x27;)
+    ax[1].set_xlabel(&#x27;PC1&#x27;); ax[1].set_ylabel(&#x27;PC2&#x27;); ax[1].legend(frameon=False, fontsize=8); ax[1].set_title(&#x27;K-means (k=3) in PCA space&#x27;)
+    Zl = hc.linkage(Ztr, &#x27;ward&#x27;); hc.dendrogram(Zl, truncate_mode=&#x27;lastp&#x27;, p=24, no_labels=True, ax=ax[2], color_threshold=Zl[-3, 2] + .01, above_threshold_color=&#x27;#999&#x27;)
+    ax[2].set_title(&#x27;Ward dendrogram (24 leaves)&#x27;); ax[2].set_ylabel(&#x27;Merge distance&#x27;)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/unsup_pca_cluster.png&#x27;, dpi=110); plt.close()
+    Zdf = pd.DataFrame(Ztr, columns=UNSUP).assign(c=lab).groupby(&#x27;c&#x27;).mean()
+    f, ax = plt.subplots(1, 2, figsize=(11.5, 3.9), gridspec_kw={&#x27;width_ratios&#x27;: [1.5, 1]})
+    im = ax[0].imshow(Zdf.T.values, cmap=&#x27;RdBu_r&#x27;, vmin=-1.6, vmax=1.6, aspect=&#x27;auto&#x27;)
+    ax[0].set_xticks(range(K)); ax[0].set_xticklabels([f&#x27;Cluster {i+1}&#x27; for i in range(K)]); ax[0].set_yticks(range(len(UNSUP))); ax[0].set_yticklabels(UNSUP, fontsize=8)
+    for i in range(len(UNSUP)):
+        for j in range(K): ax[0].text(j, i, f&#x27;{Zdf.values[j, i]:.1f}&#x27;, ha=&#x27;center&#x27;, va=&#x27;center&#x27;, fontsize=7)
+    plt.colorbar(im, ax=ax[0], label=&#x27;standardised mean&#x27;); ax[0].set_title(&#x27;Cluster profiles (z-scores)&#x27;)
+    ax[1].boxplot([tr.SalePrice[lab == c] / 1e3 for c in range(K)], tick_labels=[f&#x27;Cluster {i+1}&#x27; for i in range(K)], showfliers=False, patch_artist=True,
+                  boxprops=dict(facecolor=&#x27;#cfe0f1&#x27;), medianprops=dict(color=RED))
+    ax[1].set_ylabel(&#x27;Sale price ($000), external check&#x27;); ax[1].set_title(&#x27;Price by cluster&#x27;)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/unsup_profiles.png&#x27;, dpi=110); plt.close()
+    return R, dict(Ztr=Ztr, Zte=Zte, lab=lab, lab_te=lab_te)
+
+</code></pre></section><section id="s4"><h2>5. Supervised learning</h2><p>Five model families, a mean baseline, common cross-validation folds, bootstrap intervals, sensitivity checks and permutation importance.</p><pre><code># ----------------------------------------------------------------------------- 4. supervised learning
+def build_specs(NUM, CAT, SKEW):
+    nonskew = [c for c in NUM if c not in SKEW]
+    def make_pre(scaled):
+        if scaled:
+            ns = Pipeline([(&#x27;imp&#x27;, SimpleImputer(strategy=&#x27;median&#x27;)), (&#x27;log&#x27;, FunctionTransformer(np.log1p)), (&#x27;sc&#x27;, StandardScaler())])
+            nr = Pipeline([(&#x27;imp&#x27;, SimpleImputer(strategy=&#x27;median&#x27;)), (&#x27;sc&#x27;, StandardScaler())])
+        else:
+            ns = Pipeline([(&#x27;imp&#x27;, SimpleImputer(strategy=&#x27;median&#x27;))]); nr = Pipeline([(&#x27;imp&#x27;, SimpleImputer(strategy=&#x27;median&#x27;))])
+        cat = Pipeline([(&#x27;imp&#x27;, SimpleImputer(strategy=&#x27;most_frequent&#x27;)),
+                        (&#x27;oh&#x27;, OneHotEncoder(handle_unknown=&#x27;infrequent_if_exist&#x27;, min_frequency=10, sparse_output=False))])
+        return ColumnTransformer([(&#x27;ns&#x27;, ns, SKEW), (&#x27;nr&#x27;, nr, nonskew), (&#x27;c&#x27;, cat, CAT)])
+    specs = {   # name: (estimator, grid, scaled?, family)
+     &#x27;Mean baseline&#x27;: (DummyRegressor(), {}, False, &#x27;Reference&#x27;),
+     &#x27;OLS (log price)&#x27;: (LinearRegression(), {}, True, &#x27;Linear&#x27;),
+     &#x27;Elastic net&#x27;: (ElasticNet(max_iter=20000, random_state=SEED), {&#x27;m__alpha&#x27;: [3e-4, 1e-3, 3e-3, 1e-2, 3e-2], &#x27;m__l1_ratio&#x27;: [0.1, 0.5, 0.9]}, True, &#x27;Regularised linear&#x27;),
+     &#x27;SVR (RBF kernel)&#x27;: (SVR(kernel=&#x27;rbf&#x27;, epsilon=0.05), {&#x27;m__C&#x27;: [1, 3, 10], &#x27;m__gamma&#x27;: [0.0005, 0.001, 0.003]}, True, &#x27;Kernel&#x27;),
+     &#x27;Regression tree&#x27;: (DecisionTreeRegressor(random_state=SEED), {&#x27;m__max_depth&#x27;: [4, 6, 8, 12], &#x27;m__min_samples_leaf&#x27;: [5, 10, 20]}, False, &#x27;Single tree&#x27;),
+     &#x27;Random forest&#x27;: (RandomForestRegressor(n_estimators=300, n_jobs=1, random_state=SEED), {&#x27;m__max_features&#x27;: [0.2, 0.33, 0.5], &#x27;m__min_samples_leaf&#x27;: [1, 3, 5]}, False, &#x27;Bagged trees&#x27;),
+    }
+    return make_pre, specs
+
+def supervised(raw, d, tr, te, unsup, fig):
+    FEATS = [c for c in tr.columns if c not in (&#x27;Id&#x27;, &#x27;SalePrice&#x27;)]
+    CAT = [c for c in FEATS if str(tr[c].dtype) in (&#x27;object&#x27;, &#x27;str&#x27;, &#x27;string&#x27;)]; NUM = [c for c in FEATS if c not in CAT]
+    SKEW = [c for c in [&#x27;LotArea&#x27;, &#x27;GrLivArea&#x27;, &#x27;TotalSF&#x27;, &#x27;1stFlrSF&#x27;, &#x27;2ndFlrSF&#x27;, &#x27;TotalBsmtSF&#x27;, &#x27;LotFrontage&#x27;, &#x27;MasVnrArea&#x27;, &#x27;BsmtFinSF1&#x27;, &#x27;BsmtFinSF2&#x27;, &#x27;BsmtUnfSF&#x27;,
+                        &#x27;GarageArea&#x27;, &#x27;WoodDeckSF&#x27;, &#x27;OpenPorchSF&#x27;, &#x27;EnclosedPorch&#x27;, &#x27;3SsnPorch&#x27;, &#x27;ScreenPorch&#x27;, &#x27;PoolArea&#x27;, &#x27;MiscVal&#x27;, &#x27;LowQualFinSF&#x27;, &#x27;PorchSF&#x27;] if c in NUM]
+    Xtr, Xte = tr[FEATS], te[FEATS]; ytr, yte = np.log(tr.SalePrice.values), np.log(te.SalePrice.values); yt = te.SalePrice.values
+    make_pre, specs = build_specs(NUM, CAT, SKEW)
+    folds = KFold(5, shuffle=True, random_state=SEED)                    # identical folds for every model
+    res, preds, fitted = {}, {}, {}
+    for name, (est, grid, scaled, fam) in specs.items():
+        pipe = Pipeline([(&#x27;pre&#x27;, make_pre(scaled)), (&#x27;m&#x27;, est)])
+        if grid:
+            gs = GridSearchCV(pipe, grid, cv=folds, scoring=&#x27;neg_root_mean_squared_error&#x27;, refit=True).fit(Xtr, ytr)
+            best, bi = gs.best_estimator_, gs.best_index_
+            cv, sd, params = -gs.best_score_, float(gs.cv_results_[&#x27;std_test_score&#x27;][bi]), {k.replace(&#x27;m__&#x27;, &#x27;&#x27;): v for k, v in gs.best_params_.items()}
+        else:
+            best = clone(pipe).fit(Xtr, ytr); params = {}
+            o = cross_val_predict(clone(pipe), Xtr, ytr, cv=folds); fr = [rm(ytr[v], o[v]) for _, v in folds.split(Xtr)]; cv, sd = float(np.mean(fr)), float(np.std(fr))
+        oof = cross_val_predict(clone(best), Xtr, ytr, cv=folds)
+        p = best.predict(Xte); pr = np.exp(p)
+        res[name] = dict(family=fam, params=params, cv_rmsle=float(cv), cv_sd=sd, cv_rmse_usd=rm(np.exp(ytr), np.exp(oof)), test_rmse=rm(yt, pr),
+                         test_mae=float(np.mean(np.abs(yt - pr))), test_r2=float(1 - np.sum((yt - pr) ** 2) / np.sum((yt - yt.mean()) ** 2)), test_rmsle=rm(yte, p))
+        preds[name], fitted[name] = pr, best
+        print(f&#x27;{name:18s} CV RMSLE {cv:.4f}+-{sd:.4f} | test RMSE ${res[name][&quot;test_rmse&quot;]:,.0f}  R2 {res[name][&quot;test_r2&quot;]:.3f}  {params}&#x27;, flush=True)
+    best_name = min([n for n in res if n != &#x27;Mean baseline&#x27;], key=lambda n: res[n][&#x27;cv_rmsle&#x27;])
+    # paired bootstrap over test homes (2000 resamples)
+    rng = np.random.RandomState(SEED); idx = rng.randint(0, len(yt), (2000, len(yt)))
+    eb = (yt - preds[best_name]) ** 2
+    for n in res:
+        e = (yt - preds[n]) ** 2; b = np.sqrt(e[idx].mean(1)); diff = b - np.sqrt(eb[idx].mean(1))
+        res[n][&#x27;test_rmse_ci&#x27;] = [float(np.percentile(b, 2.5)), float(np.percentile(b, 97.5))]
+        res[n][&#x27;diff_vs_best&#x27;] = [float(diff.mean()), float(np.percentile(diff, 2.5)), float(np.percentile(diff, 97.5))]
+    R = {&#x27;models&#x27;: res, &#x27;cv_best&#x27;: best_name}
+    # sensitivity: put the two removed partial sales back into the training data
+    rem = clean(raw); rem = rem[(rem.GrLivArea &gt; 4000) &amp; (rem.SaleCondition == &#x27;Partial&#x27;)]
+    Xa, ya = pd.concat([Xtr, rem[FEATS]]), np.concatenate([ytr, np.log(rem.SalePrice.values)])
+    R[&#x27;sensitivity_outliers&#x27;] = {n: dict(without=res[n][&#x27;test_rmse&#x27;], with_outliers=rm(yt, np.exp(clone(fitted[n]).fit(Xa, ya).predict(Xte)))) for n in [best_name, &#x27;Elastic net&#x27;, &#x27;Random forest&#x27;]}
+    # do PCs / cluster label add anything for the elastic net?  (unsupervised fits use training predictors only)
+    pca3 = PCA(3).fit(unsup[&#x27;Ztr&#x27;]); P = pca3.transform(unsup[&#x27;Ztr&#x27;])
+    A = Xtr.copy()
+    for i in range(3): A[f&#x27;PC{i+1}&#x27;] = P[:, i]
+    A[&#x27;Cluster&#x27;] = [&#x27;C&#x27; + str(v + 1) for v in unsup[&#x27;lab&#x27;]]
+    NUM2, CAT2 = NUM + [&#x27;PC1&#x27;, &#x27;PC2&#x27;, &#x27;PC3&#x27;], CAT + [&#x27;Cluster&#x27;]
+    make_pre2, _ = build_specs(NUM2, CAT2, SKEW)
+    en = Pipeline([(&#x27;pre&#x27;, make_pre2(True)), (&#x27;m&#x27;, clone(fitted[&#x27;Elastic net&#x27;].named_steps[&#x27;m&#x27;]))])
+    o = cross_val_predict(en, A, ytr, cv=folds)
+    R[&#x27;unsup_as_features&#x27;] = dict(cv_rmsle_with=float(np.mean([rm(ytr[v], o[v]) for _, v in folds.split(Xtr)])), cv_rmsle_without=res[&#x27;Elastic net&#x27;][&#x27;cv_rmsle&#x27;])
+    # error by price band and by neighbourhood (CV-best model, test set)
+    t = te.assign(pred=preds[best_name]); t[&#x27;err&#x27;] = t.pred - t.SalePrice
+    t[&#x27;band&#x27;] = pd.qcut(t.SalePrice, 5, labels=[&#x27;Q1 (lowest)&#x27;, &#x27;Q2&#x27;, &#x27;Q3&#x27;, &#x27;Q4&#x27;, &#x27;Q5 (highest)&#x27;])
+    R[&#x27;by_band&#x27;] = {str(k): dict(rmse=float(np.sqrt((g.err ** 2).mean())), mape=float((g.err.abs() / g.SalePrice).mean() * 100), bias=float(g.err.mean())) for k, g in t.groupby(&#x27;band&#x27;)}
+    # figures
+    show = [&#x27;OLS (log price)&#x27;, &#x27;Elastic net&#x27;, &#x27;SVR (RBF kernel)&#x27;, &#x27;Random forest&#x27;]; cm = {&#x27;OLS (log price)&#x27;: &#x27;#8d99a6&#x27;, &#x27;Elastic net&#x27;: BLUE, &#x27;SVR (RBF kernel)&#x27;: PURP, &#x27;Random forest&#x27;: GREEN}
+    f, ax = plt.subplots(1, 4, figsize=(12, 3.1), sharex=True, sharey=True)
+    for a, n in zip(ax, show):
+        a.scatter(yt / 1e3, preds[n] / 1e3, s=8, color=cm[n], alpha=.7); a.plot([40, 520], [40, 520], &#x27;k--&#x27;, lw=.8)
+        a.set_title(f&#x27;{n}\nRMSE ${res[n][&quot;test_rmse&quot;]/1e3:.1f}k&#x27;, fontsize=9); a.set_xlabel(&#x27;Actual ($000)&#x27;)
+    ax[0].set_ylabel(&#x27;Predicted ($000)&#x27;); plt.tight_layout(); plt.savefig(f&#x27;{fig}/sup_actual_pred.png&#x27;, dpi=110); plt.close()
+    f, ax = plt.subplots(1, 2, figsize=(10, 3.5)); names = sorted([n for n in res if n != &#x27;Mean baseline&#x27;], key=lambda n: res[n][&#x27;test_rmse&#x27;])
+    for i, n in enumerate(names):
+        lo, hi = res[n][&#x27;test_rmse_ci&#x27;]; r_ = res[n][&#x27;test_rmse&#x27;]
+        ax[0].errorbar(r_ / 1e3, i, xerr=[[r_ / 1e3 - lo / 1e3], [hi / 1e3 - r_ / 1e3]], fmt=&#x27;o&#x27;, color=BLUE, capsize=3)
+    ax[0].set_yticks(range(len(names))); ax[0].set_yticklabels(names); ax[0].invert_yaxis(); ax[0].set_xlabel(&#x27;Test RMSE ($000), 95% bootstrap CI&#x27;); ax[0].set_title(&#x27;Holdout error with uncertainty&#x27;)
+    bands = list(R[&#x27;by_band&#x27;]); ax[1].bar(range(5), [R[&#x27;by_band&#x27;][b][&#x27;mape&#x27;] for b in bands], color=ORANGE)
+    ax[1].set_xticks(range(5)); ax[1].set_xticklabels(bands, rotation=25, ha=&#x27;right&#x27;, fontsize=8); ax[1].set_ylabel(&#x27;Mean abs. % error&#x27;); ax[1].set_title(f&#x27;{best_name}: error by price band&#x27;)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/sup_ci_bands.png&#x27;, dpi=110); plt.close()
+    # permutation importance of the CV-best model, on CV validation folds only (grouped by original column)
+    imp = pd.DataFrame(0.0, index=FEATS, columns=range(5)); prng = np.random.RandomState(0)
+    for k, (a, v) in enumerate(folds.split(Xtr)):
+        m = clone(fitted[best_name]).fit(Xtr.iloc[a], ytr[a]); Xv = Xtr.iloc[v]; base = rm(ytr[v], m.predict(Xv))
+        for c in FEATS:
+            sc_ = []
+            for _ in range(3):
+                Xp = Xv.copy(); Xp[c] = prng.permutation(Xp[c].values); sc_.append(rm(ytr[v], m.predict(Xp)) - base)
+            imp.loc[c, k] = np.mean(sc_)
+    mi, sd = imp.mean(1).sort_values(ascending=False), imp.std(1); top = mi.head(12)
+    R[&#x27;importance_top12&#x27;] = top.round(4).to_dict()
+    f, ax = plt.subplots(figsize=(6.5, 4)); ax.barh(top.index[::-1], top.values[::-1], xerr=sd[top.index][::-1].values, color=BLUE, capsize=2)
+    ax.set_xlabel(&#x27;Increase in validation RMSLE when column is shuffled&#x27;); ax.set_title(&#x27;Permutation importance (CV validation folds)&#x27;)
+    plt.tight_layout(); plt.savefig(f&#x27;{fig}/sup_importance.png&#x27;, dpi=110); plt.close()
+    return R
+
+</code></pre></section><section id="s5"><h2>6. Execution</h2><p>Command-line entry point and output generation.</p><pre><code># ----------------------------------------------------------------------------- main
+if __name__ == &#x27;__main__&#x27;:
+    ap = argparse.ArgumentParser(); ap.add_argument(&#x27;--data&#x27;, default=&#x27;.&#x27;, help=&#x27;folder containing train.csv&#x27;); ap.add_argument(&#x27;--out&#x27;, default=&#x27;results&#x27;)
+    a = ap.parse_args(); fig = os.path.join(a.out, &#x27;figs&#x27;); os.makedirs(fig, exist_ok=True)
+    raw, d, removed = get_data(a.data); raw_c = clean(raw); tr, te = split(d)
+    print(f&#x27;{len(raw)} raw homes -&gt; {len(d)} after removing Ids {removed.Id.tolist()}; train {len(tr)} / test {len(te)}&#x27;)
+    eda(raw_c, d, fig)
+    RU, unsup = unsupervised(tr, te, fig)
+    RS = supervised(raw, d, tr, te, unsup, fig)
+    json.dump({&#x27;unsupervised&#x27;: RU, &#x27;supervised&#x27;: RS}, open(os.path.join(a.out, &#x27;results.json&#x27;), &#x27;w&#x27;), indent=1, default=float)
+    print(&#x27;done -&gt;&#x27;, a.out)
+</code></pre></section><h2>Reusable analysis skill</h2><p>The provided skill is included verbatim for reproducibility.</p><pre><code>---
+name: random-forest-regression
+description: Fit, tune, evaluate and interpret a random forest for a numeric response on any tabular dataset, with leakage-safe splitting, a baseline, a negative control and honest uncertainty. Use when the user wants to predict a continuous outcome (price, score, duration, dose) from mixed numeric/categorical columns and wants a defensible random-forest analysis, not just a fitted model.
+---
+
+# Random forest regression (reusable analysis skill)
+
+Follow the steps in order. After each step write one sentence stating the decision and why, so the final report can cite it.
+
+## 1. Frame the problem
+- Confirm the response is numeric. State the unit and what a &quot;useful&quot; error is in that unit.
+- List columns that must NOT be predictors: identifiers, the response itself, anything recorded after the outcome (leakage), near-copies of the response.
+- Ask whether the goal is prediction or explanation. Importance scores answer &quot;what does the model rely on&quot;, never &quot;what causes the response&quot;.
+
+## 2. Read and audit the data (before any modelling)
+- Read files with default NA-parsing OFF (pandas: `keep_default_na=False, na_values=[&#39;&#39;]`). Strings such as &quot;NA&quot;, &quot;None&quot;, &quot;N/A&quot; are often real category labels.
+- Read the data dictionary. For each column with missing-looking entries decide: **absent feature** (code as an explicit &quot;None&quot; level / 0) or **truly unknown** (impute inside the pipeline). Report counts of each.
+- Report: n rows, response summary and skewness, numeric vs categorical counts, constant columns, high-cardinality columns, duplicated rows.
+- If the response is right-skewed (skew &gt; 1) or spans orders of magnitude, model log(response) and report errors on both scales. Forests do not need scaling of predictors.
+- Flag influential or impossible rows. Remove only by a documented rule written before looking at test performance; keep a sensitivity run with them included.
+
+## 3. Split once, then freeze the test set
+- Hold out 20 % as a test set (stratify a numeric response by quantile bins). Fix a seed. Never touch the test set for cleaning decisions, tuning, feature selection or importance.
+- Build ONE set of CV folds (e.g. `KFold(5, shuffle=True, random_state=seed)`) and reuse it for every model compared.
+
+## 4. Pipeline (all learned steps fitted inside training folds)
+- Numeric: median imputation. Categorical: most-frequent imputation, one-hot with `handle_unknown=&#39;infrequent_if_exist&#39;` and `min_frequency` about 10. Ordered categories (e.g. Poor&lt;Fair&lt;Good&lt;Excellent) become integers.
+- Engineer only features justified by the data dictionary (totals, ages) and say so.
+
+## 5. Baselines
+- Always report a mean-only baseline and one regularised linear model on the same folds. A forest that does not beat the linear model is a finding, not a failure.
+
+## 6. Fit and tune
+- `RandomForestRegressor(n_estimators&gt;=300, random_state=seed)`. Tune `max_features` (e.g. 0.2, 0.33, 0.5, 1.0) and `min_samples_leaf` (e.g. 1, 3, 5, 10) by CV on the training set only, scoring RMSE of the modelling scale.
+- **Check grid edges.** If the best value is the smallest or largest grid value, extend the grid once and re-tune, or state that the optimum may lie outside the grid. An edge that is a natural bound (e.g. `min_samples_leaf=1`, `max_features=1.0`) needs no extension; just report it.
+- Report CV mean and fold SD, not just the best mean.
+
+## 7. Evaluate once
+- Refit on all training rows with the chosen settings; predict the test set once.
+- Report RMSE and MAE in original units, R&#178;, and RMSLE (if log-modelled), with a 95 % bootstrap CI over test rows. Compare with the baseline and the linear model using a paired bootstrap difference.
+- Inspect errors by response range (quintiles) and by an important group. Look for bias at the extremes (forests shrink toward the mean).
+
+## 8. Checks the agent must run and report
+1. **Negative control:** refit the identical pipeline on a shuffled response; test R&#178; must be near 0 (or negative). If not, there is leakage.
+2. **Split audit:** no row id in both train and test; no step (imputer, encoder, engineered statistic) fitted on test rows.
+3. **Recompute** one headline metric by hand (numpy) and compare with the library value.
+4. **Seed sensitivity:** refit the chosen model with 3 other seeds; report the range of test RMSE.
+
+## 9. Interpret
+- Permutation importance computed on **CV validation folds** (not the test set), grouped by original column, with the fold SD. Say that correlated predictors share importance.
+- Optionally add partial dependence for the top 2-3 columns. Never claim causality.
+
+## 10. Report
+Return: data audit table, decisions list, tuning table (with grid edges noted), test metrics with CIs, negative-control and seed results, importance figure, 3-5 sentences of interpretation, and limitations. Do not state a result that was not computed.
+</code></pre></main></body></html>
